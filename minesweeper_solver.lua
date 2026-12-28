@@ -1,11 +1,5 @@
--- Matcha LuaVM Minesweeper Solver (Full CSP Solver, Minimal Dot Overlay)
+-- Matcha LuaVM Minesweeper Solver (Ultra-Fast CSP + Minimal Dot Overlay)
 -- Press [H] to toggle on/off.
--- Solver:
---   * Constraint Satisfaction Problem (CSP) engine:
---       1. Arc-consistency / unit propagation + pairwise linear constraint reduction
---       2. Union-Find (DSU) constraint partitioning (no BFS)
---       3. MRV-ordered (most-constrained-first) backtracking with forward checking
---          & global mine-count pruning
 -- Visuals:
 --   * Red dot    = Deduced mine (bomb)
 --   * Green dot  = Deduced safe (not bomb)
@@ -23,14 +17,18 @@ local LocalPlayer = Players.LocalPlayer
 -- Constants
 --------------------------------------------------------------------------------
 local TOGGLE_KEY      = 0x48 -- H key
-local SCAN_WAIT       = 0.01 -- 100 Hz responsive loop
-local BG_SLICE_SIZE   = 40   -- far interior tiles checked per tick
-local LOCAL_RADIUS_SQ = 38 * 38
-local RECHECK_BOARD_S = 0.25 -- fast round-reset / new-board detection
-local CSP_MAX_VARS    = 20   -- MRV + forward checking handles up to 20-var components fast
-local CSP_MAX_NODES   = 8000
-local MAX_DRAW        = 120
-local MAX_DIST_SQ     = 110 * 110
+local SCAN_WAIT       = 0.04 -- 25 Hz: ~40ms response, 4x less VM contention
+local LOCAL_GRID_RAD  = 2    -- 5x5 grid around player checked every tick in O(1)
+local FRONTIER_SLICE  = 20   -- frontier tiles checked per tick
+local BG_SLICE        = 12   -- far interior tiles checked per tick
+local STATE_CHECK_S   = 0.35 -- lightweight round-reset check (zero GetChildren)
+local REVEALED_CHK_S  = 1.50 -- in-place reset check on one numbered tile
+local HRP_CHECK_S     = 0.50 -- cached HumanoidRootPart refresh
+local GRAY_GRACE_S    = 0.06 -- 60ms grace for NumberGui replication after Color flip
+local CSP_MAX_VARS    = 18
+local CSP_MAX_NODES   = 3500
+local MAX_DRAW        = 64
+local MAX_DIST_SQ     = 85 * 85
 local DOT_RADIUS      = 5
 
 local COL_MINE        = Color3.fromRGB(255, 65, 65)
@@ -43,8 +41,53 @@ local NEIGHBOR_OFFSETS = {
     {-1,  1}, {0,  1}, {1,  1},
 }
 
+local abs = math.abs
+local floor = math.floor
+local min = math.min
+local max = math.max
+
 local function keyOf(gx, gz)
     return gx * 10000 + gz
+end
+
+local function isRevealedColor(col)
+    return abs(col.R - col.G) < 0.05 and abs(col.G - col.B) < 0.05 and col.R > 0.65
+end
+
+--------------------------------------------------------------------------------
+-- Cached Service & Character References (Zero FindFirstChild in hot loops)
+--------------------------------------------------------------------------------
+local cachedCam = nil
+local cachedHrp = nil
+local lastHrpCheck = 0
+
+local infoGameRunning = nil
+local infoProgress = nil
+local infoMines = nil
+local infoMinesIsTiles = false
+
+local function refreshInfoRefs()
+    local info = ReplicatedStorage:FindFirstChild("Info")
+    if not info then return end
+    infoGameRunning = info:FindFirstChild("GameRunning")
+    infoProgress = info:FindFirstChild("Progress")
+    infoMines = info:FindFirstChild("Mines")
+    infoMinesIsTiles = infoMines ~= nil and infoMines:FindFirstChild("Tiles") ~= nil
+end
+
+local function getHrpFast(now)
+    if cachedHrp and (now - lastHrpCheck) < HRP_CHECK_S then
+        return cachedHrp
+    end
+    lastHrpCheck = now
+    local char = LocalPlayer and LocalPlayer.Character
+    cachedHrp = char and char:FindFirstChild("HumanoidRootPart") or nil
+    return cachedHrp
+end
+
+local function getPartsFolder()
+    local flag = Workspace:FindFirstChild("Flag")
+    return flag and flag:FindFirstChild("Parts")
 end
 
 --------------------------------------------------------------------------------
@@ -55,86 +98,78 @@ local hWasDown = false
 
 local board = nil
 local renderItems = {}
-local lastBoardCheck = 0
+local lastStateCheck = 0
+local lastRevealedCheck = 0
 local lastProgress = 0
+local frontCursor = 1
 local bgCursor = 1
 
 --------------------------------------------------------------------------------
--- Pre-allocated Dot Pool (1 Circle per tile)
+-- Pre-allocated Dot Pool (With Color/Visibility Diff Cache)
 --------------------------------------------------------------------------------
 local dots = {}
+local dotVisible = {}
+local dotColor = {}
+local lastDrawCount = 0
+
 for i = 1, MAX_DRAW do
     local d = Drawing.new("Circle")
     pcall(function()
         d.Radius = DOT_RADIUS
-        d.NumSides = 16
+        d.NumSides = 12
         d.Filled = true
         d.Transparency = 1
         d.ZIndex = 3
         d.Visible = false
     end)
     dots[i] = d
+    dotVisible[i] = false
+    dotColor[i] = nil
 end
 
 local function hideAll()
-    for i = 1, MAX_DRAW do
-        dots[i].Visible = false
+    for i = 1, lastDrawCount do
+        if dotVisible[i] then
+            dots[i].Visible = false
+            dotVisible[i] = false
+        end
     end
+    lastDrawCount = 0
 end
 
 local function clearBoard()
     board = nil
     renderItems = {}
     lastProgress = 0
+    frontCursor = 1
     bgCursor = 1
 end
 
 --------------------------------------------------------------------------------
--- Board Cache Builder (Waits for full spawn, runs ONCE per round)
+-- Tile Clue Reader & Board Cache Builder (Runs ONCE per round)
 --------------------------------------------------------------------------------
-local function getPartsFolder()
-    local flag = Workspace:FindFirstChild("Flag")
-    return flag and flag:FindFirstChild("Parts")
-end
-
-local function getGameInfo()
-    local info = ReplicatedStorage:FindFirstChild("Info")
-    if not info then
-        return true, 0, 0
-    end
-    local gr = info:FindFirstChild("GameRunning")
-    local running = (not gr) or (gr.Value == true)
-
-    local progVal = info:FindFirstChild("Progress")
-    local progress = progVal and (tonumber(progVal.Value) or 0) or 0
-
-    local totalMines = 0
-    local mv = info:FindFirstChild("Mines")
-    if mv and not mv:FindFirstChild("Tiles") then
-        totalMines = tonumber(mv.Value) or 0
-    end
-
-    return running, progress, totalMines
-end
-
-local function readTileClue(part)
+local function readTileClue(part, col, allowColorFallback)
     local ng = part:FindFirstChild("NumberGui")
-    if not ng then
-        return false, -1
-    end
-    local lbl = ng:FindFirstChild("TextLabel") or ng:FindFirstChildOfClass("TextLabel")
-    local txt = lbl and lbl.Text or ""
-    if txt == "" then
+    if ng then
+        local lbl = ng:FindFirstChild("TextLabel") or ng:FindFirstChildOfClass("TextLabel")
+        local txt = lbl and lbl.Text or ""
+        if txt == "X" then
+            return false, -1
+        end
+        local n = tonumber(txt)
+        if n and n >= 1 and n <= 8 then
+            return true, n
+        end
         return true, 0
     end
-    local n = tonumber(txt)
-    if n and n >= 1 and n <= 8 then
-        return true, n
+    if allowColorFallback and col and isRevealedColor(col) then
+        return true, 0
     end
     return false, -1
 end
 
 local function buildBoard()
+    refreshInfoRefs()
     local partsFolder = getPartsFolder()
     if not partsFolder then return nil end
 
@@ -142,9 +177,9 @@ local function buildBoard()
     local count = #children
     if count == 0 then return nil end
 
-    local stableTries = 0
-    while stableTries < 15 do
-        task.wait(0.05)
+    -- Wait briefly for Parts count to stabilize when a new board is spawning
+    for _ = 1, 12 do
+        task.wait(0.04)
         partsFolder = getPartsFolder()
         if not partsFolder then return nil end
         children = partsFolder:GetChildren()
@@ -153,7 +188,6 @@ local function buildBoard()
             break
         end
         count = newCount
-        stableTries = stableTries + 1
     end
 
     if count == 0 then return nil end
@@ -164,7 +198,7 @@ local function buildBoard()
 
     for i = 1, count do
         local p = children[i]
-        if p and p:IsA("BasePart") then
+        if p then
             local pos = p.Position
             local sz = p.Size
             if sz.X > 0.5 then tileSize = sz.X end
@@ -176,12 +210,14 @@ local function buildBoard()
 
     if #raw == 0 then return nil end
 
+    local invTile = 1 / tileSize
     local cells = {}
     local list = {}
     local unrevealed = {}
+    local activeClues = {}
     local frontier = {}
     local inFrontier = {}
-    local sampleRevealed = nil
+    local sampleNumbered = nil
 
     for i = 1, #raw do
         local r = raw[i]
@@ -189,11 +225,11 @@ local function buildBoard()
         local pos = r.pos
         local sz = r.size
         local col = r.col
-        local gx = math.floor((pos.X - minX) / tileSize + 0.5)
-        local gz = math.floor((pos.Z - minZ) / tileSize + 0.5)
+        local gx = floor((pos.X - minX) * invTile + 0.5)
+        local gz = floor((pos.Z - minZ) * invTile + 0.5)
         local k = keyOf(gx, gz)
 
-        local revealed, number = readTileClue(p)
+        local revealed, number = readTileClue(p, col, true)
         local topY = pos.Y + sz.Y * 0.5 + 0.1
 
         local cell = {
@@ -209,15 +245,21 @@ local function buildBoard()
             topCenter = Vector3.new(pos.X, topY, pos.Z),
             revealed = revealed,
             number = number,
+            graySince = nil,
             knownMine = false,
             knownSafe = false,
             unrevIdx = 0,
+            clueActive = false,
             neighbors = {},
         }
         cells[k] = cell
         list[#list + 1] = cell
         if revealed then
-            if not sampleRevealed then sampleRevealed = cell end
+            if number >= 1 then
+                if not sampleNumbered then sampleNumbered = cell end
+                cell.clueActive = true
+                activeClues[#activeClues + 1] = cell
+            end
         else
             local ui = #unrevealed + 1
             unrevealed[ui] = cell
@@ -249,18 +291,25 @@ local function buildBoard()
         end
     end
 
-    local _, progress, totalMines = getGameInfo()
-    lastProgress = progress
+    local totalMines = 0
+    if infoMines and not infoMinesIsTiles then
+        totalMines = tonumber(infoMines.Value) or 0
+    end
+    lastProgress = infoProgress and (tonumber(infoProgress.Value) or 0) or 0
+    frontCursor = 1
     bgCursor = 1
 
     return {
         partsFolder = partsFolder,
         samplePart = raw[1].part,
-        sampleRevealed = sampleRevealed,
-        count = count,
+        sampleNumbered = sampleNumbered,
+        minX = minX,
+        minZ = minZ,
+        invTile = invTile,
         cells = cells,
         list = list,
         unrevealed = unrevealed,
+        activeClues = activeClues,
         frontier = frontier,
         inFrontier = inFrontier,
         totalMines = totalMines,
@@ -268,7 +317,8 @@ local function buildBoard()
 end
 
 --------------------------------------------------------------------------------
--- Fast Color-Diff + Direct DFS Flood-Fill Scanner (No BFS)
+-- Ultra-Fast O(1) Local Grid + Sliced Frontier + Iterative DFS Flood-Fill Scan
+-- ZERO closures, ZERO per-tile pcall
 --------------------------------------------------------------------------------
 local function removeUnrevealed(b, c)
     local idx = c.unrevIdx
@@ -284,34 +334,47 @@ local function removeUnrevealed(b, c)
     c.unrevIdx = 0
 end
 
--- Returns: 0 = unchanged, 1 = revealed, -1 = destroyed/invalid
-local function checkCellReveal(b, c, dfsStack, seen)
-    if c.revealed then return 0 end
-    local part = c.part
-    local ok, col = pcall(function() return part.Color end)
-    if not ok or not col then
-        return -1
-    end
-    if col.R == c.origR and col.G == c.origG and col.B == c.origB then
-        return 0
+local function checkCellReveal(b, c, dfsStack, seen, now)
+    if c.revealed then return false end
+    local col = c.part.Color
+    local revColor = isRevealedColor(col)
+    local colorChanged = abs(col.R - c.origR) >= 0.01 or abs(col.G - c.origG) >= 0.01 or abs(col.B - c.origB) >= 0.01
+    if not colorChanged and not revColor then
+        return false
     end
 
-    local ok2, revealed, number = pcall(readTileClue, part)
-    if not ok2 then
-        return -1
-    end
+    local revealed, number = readTileClue(c.part, col, false)
     if not revealed then
-        return 0
+        if revColor then
+            if not c.graySince then
+                c.graySince = now
+                return false
+            end
+            if (now - c.graySince) >= GRAY_GRACE_S then
+                revealed = true
+                number = 0
+            else
+                return false
+            end
+        else
+            return false
+        end
     end
 
     c.revealed = true
     c.number = number
+    c.graySince = nil
     c.knownMine = false
     c.knownSafe = false
-    if not b.sampleRevealed then
-        b.sampleRevealed = c
-    end
     removeUnrevealed(b, c)
+
+    if number >= 1 then
+        if not b.sampleNumbered then
+            b.sampleNumbered = c
+        end
+        c.clueActive = true
+        b.activeClues[#b.activeClues + 1] = c
+    end
 
     local nb = c.neighbors
     for j = 1, #nb do
@@ -327,133 +390,143 @@ local function checkCellReveal(b, c, dfsStack, seen)
             end
         end
     end
-    return 1
+    return true
 end
 
-local function scanFast(b, hrpPos)
+local function scanFast(b, hrpPos, now)
     local changed = false
     local dfsStack = {}
     local seen = {}
 
-    -- 1. Active frontier
-    local front = b.frontier
-    local i = 1
-    while i <= #front do
-        local c = front[i]
-        if c.revealed then
-            b.inFrontier[c] = nil
-            front[i] = front[#front]
-            front[#front] = nil
-        else
-            local st = checkCellReveal(b, c, dfsStack, seen)
-            if st == -1 then return false, true end
-            if st == 1 then
-                changed = true
-                b.inFrontier[c] = nil
-                front[i] = front[#front]
-                front[#front] = nil
-            else
-                i = i + 1
+    -- 1. O(1) 5x5 grid check around LocalPlayer (at most 25 lookups)
+    if hrpPos then
+        local pgx = floor((hrpPos.X - b.minX) * b.invTile + 0.5)
+        local pgz = floor((hrpPos.Z - b.minZ) * b.invTile + 0.5)
+        local cells = b.cells
+        for dx = -LOCAL_GRID_RAD, LOCAL_GRID_RAD do
+            local gx = pgx + dx
+            for dz = -LOCAL_GRID_RAD, LOCAL_GRID_RAD do
+                local c = cells[keyOf(gx, pgz + dz)]
+                if c and not c.revealed and not seen[c] then
+                    seen[c] = true
+                    if checkCellReveal(b, c, dfsStack, seen, now) then
+                        changed = true
+                    end
+                end
             end
         end
     end
 
-    -- 2. Tiles near LocalPlayer
-    local unrev = b.unrevealed
-    if hrpPos then
-        local px, pz = hrpPos.X, hrpPos.Z
-        local idx = 1
-        while idx <= #unrev do
-            local c = unrev[idx]
-            local dx = c.px - px
-            local dz = c.pz - pz
-            if (dx * dx + dz * dz) <= LOCAL_RADIUS_SQ then
-                local st = checkCellReveal(b, c, dfsStack, seen)
-                if st == -1 then return false, true end
-                if st == 1 then
+    -- 2. Sliced active frontier check (bounded work per tick)
+    local front = b.frontier
+    local fLen = #front
+    if fLen > 0 then
+        local steps = min(FRONTIER_SLICE, fLen)
+        for _ = 1, steps do
+            fLen = #front
+            if fLen == 0 then break end
+            if frontCursor > fLen then frontCursor = 1 end
+            local c = front[frontCursor]
+            if c.revealed then
+                b.inFrontier[c] = nil
+                front[frontCursor] = front[fLen]
+                front[fLen] = nil
+            elseif not seen[c] then
+                seen[c] = true
+                if checkCellReveal(b, c, dfsStack, seen, now) then
                     changed = true
+                    b.inFrontier[c] = nil
+                    front[frontCursor] = front[#front]
+                    front[#front] = nil
                 else
-                    idx = idx + 1
+                    frontCursor = frontCursor + 1
                 end
             else
-                idx = idx + 1
+                frontCursor = frontCursor + 1
             end
         end
     end
 
-    -- 3. Rolling background slice for far-away islands
-    local totalUnrev = #unrev
-    if totalUnrev > 0 then
-        local steps = math.min(BG_SLICE_SIZE, totalUnrev)
+    -- 3. Rolling background slice for far-away islands opened by other players
+    local unrev = b.unrevealed
+    local uLen = #unrev
+    if uLen > 0 then
+        local steps = min(BG_SLICE, uLen)
         for _ = 1, steps do
-            if #unrev == 0 then break end
-            if bgCursor > #unrev then bgCursor = 1 end
+            uLen = #unrev
+            if uLen == 0 then break end
+            if bgCursor > uLen then bgCursor = 1 end
             local c = unrev[bgCursor]
-            local st = checkCellReveal(b, c, dfsStack, seen)
-            if st == -1 then return false, true end
-            if st == 1 then
-                changed = true
+            if not seen[c] then
+                seen[c] = true
+                if checkCellReveal(b, c, dfsStack, seen, now) then
+                    changed = true
+                else
+                    bgCursor = bgCursor + 1
+                end
             else
                 bgCursor = bgCursor + 1
             end
         end
     end
 
-    -- 4. Iterative DFS expansion for any flood-fill patch that just opened
+    -- 4. Instant iterative DFS expansion for any flood-fill patch that just opened
     while #dfsStack > 0 do
         local c = dfsStack[#dfsStack]
         dfsStack[#dfsStack] = nil
         if not c.revealed then
-            local st = checkCellReveal(b, c, dfsStack, seen)
-            if st == -1 then return false, true end
-            if st == 1 then
+            if checkCellReveal(b, c, dfsStack, seen, now) then
                 changed = true
             end
         end
     end
 
-    return changed, false
+    return changed
 end
 
 --------------------------------------------------------------------------------
--- Full CSP Solver:
---   1. Unit Propagation + Coupled Constraint Reduction (Arc Consistency)
---   2. Union-Find (DSU) Independent Subproblem Partitioning
---   3. MRV-Ordered Forward-Checking Backtracking CSP + Global Mine-Count Pruning
+-- Fast Active-Frontier CSP Solver:
+--   1. Active-clue pruning (never scans satisfied or 0 tiles)
+--   2. Unit propagation + pairwise constraint subtraction (Arc Consistency)
+--   3. Union-Find (DSU) partitioning + MRV Forward-Checking Backtracking
 --------------------------------------------------------------------------------
 local function solveCSP(b)
-    local list = b.list
+    local activeClues = b.activeClues
     local unrev = b.unrevealed
 
-    -- Build active linear constraints: sum(cells) == need
     local function buildConstraints()
         local constraints = {}
-        for i = 1, #list do
-            local c = list[i]
-            if c.revealed and c.number > 0 then
-                local unk = {}
-                local minesFound = 0
-                local nb = c.neighbors
-                for j = 1, #nb do
-                    local n = nb[j]
-                    if not n.revealed then
-                        if n.knownMine then
-                            minesFound = minesFound + 1
-                        elseif not n.knownSafe then
-                            unk[#unk + 1] = n
-                        end
+        local i = 1
+        while i <= #activeClues do
+            local c = activeClues[i]
+            local unk = {}
+            local minesFound = 0
+            local nb = c.neighbors
+            for j = 1, #nb do
+                local n = nb[j]
+                if not n.revealed then
+                    if n.knownMine then
+                        minesFound = minesFound + 1
+                    elseif not n.knownSafe then
+                        unk[#unk + 1] = n
                     end
                 end
+            end
+            if #unk == 0 then
+                c.clueActive = false
+                activeClues[i] = activeClues[#activeClues]
+                activeClues[#activeClues] = nil
+            else
                 local need = c.number - minesFound
-                if #unk > 0 and need >= 0 and need <= #unk then
+                if need >= 0 and need <= #unk then
                     constraints[#constraints + 1] = { cells = unk, need = need }
                 end
+                i = i + 1
             end
         end
         return constraints
     end
 
-    -- Global mine-count constraint propagation
     local function propagateGlobal()
         if b.totalMines <= 0 then return false end
         local knownMines = 0
@@ -479,26 +552,22 @@ local function solveCSP(b)
         return false
     end
 
-    -- Arc consistency: unit propagation + subset/overlap constraint reduction
     local function propagateConstraints()
-        local anyChanged = false
         local changed = true
         while changed do
             changed = false
             local constraints = buildConstraints()
 
-            -- Unit propagation (need == 0 or need == #cells)
+            -- Unit propagation
             for i = 1, #constraints do
                 local con = constraints[i]
                 local cs = con.cells
                 if con.need == 0 then
                     for j = 1, #cs do cs[j].knownSafe = true end
                     changed = true
-                    anyChanged = true
                 elseif con.need == #cs then
                     for j = 1, #cs do cs[j].knownMine = true end
                     changed = true
-                    anyChanged = true
                 end
             end
 
@@ -547,12 +616,10 @@ local function solveCSP(b)
                                         for m = 1, #onlyA do onlyA[m].knownMine = true end
                                         for m = 1, #onlyB do onlyB[m].knownSafe = true end
                                         changed = true
-                                        anyChanged = true
                                     elseif -diff == #onlyB and (#onlyA > 0 or #onlyB > 0) then
                                         for m = 1, #onlyB do onlyB[m].knownMine = true end
                                         for m = 1, #onlyA do onlyA[m].knownSafe = true end
                                         changed = true
-                                        anyChanged = true
                                     end
                                 end
                             end
@@ -563,21 +630,18 @@ local function solveCSP(b)
 
             if not changed and propagateGlobal() then
                 changed = true
-                anyChanged = true
             end
         end
-        return anyChanged
     end
 
     propagateConstraints()
 
     -- Union-Find (DSU) + MRV Forward-Checking CSP Backtracking
-    for _ = 1, 3 do
+    for _ = 1, 2 do
         local constraints = buildConstraints()
         local nCons = #constraints
         if nCons == 0 then break end
 
-        -- Collect unique frontier variables
         local varList = {}
         local varId = {}
         for ci = 1, nCons do
@@ -593,7 +657,6 @@ local function solveCSP(b)
         end
 
         local nAllVars = #varList
-        -- Disjoint Set Union (Union-Find) to partition independent CSP subproblems
         local parent = {}
         for i = 1, nAllVars do parent[i] = i end
 
@@ -605,20 +668,15 @@ local function solveCSP(b)
             return x
         end
 
-        local function union(a, b2)
-            local ra, rb = find(a), find(b2)
-            if ra ~= rb then parent[ra] = rb end
-        end
-
         for ci = 1, nCons do
             local cs = constraints[ci].cells
-            local firstId = varId[cs[1]]
+            local ra = find(varId[cs[1]])
             for j = 2, #cs do
-                union(firstId, varId[cs[j]])
+                local rb = find(varId[cs[j]])
+                if ra ~= rb then parent[rb] = ra end
             end
         end
 
-        -- Group variables and constraints by DSU root
         local compVars = {}
         local compCons = {}
         for i = 1, nAllVars do
@@ -638,7 +696,7 @@ local function solveCSP(b)
         for i = 1, #unrev do
             if unrev[i].knownMine then knownMinesTotal = knownMinesTotal + 1 end
         end
-        local remMinesGlobal = (b.totalMines > 0) and math.max(0, b.totalMines - knownMinesTotal) or 9999
+        local remMinesGlobal = (b.totalMines > 0) and max(0, b.totalMines - knownMinesTotal) or 9999
 
         local cspFound = false
 
@@ -647,7 +705,6 @@ local function solveCSP(b)
             local consInComp = compCons[root]
 
             if nVars >= 2 and nVars <= CSP_MAX_VARS and consInComp then
-                -- Compute constraint degree per variable for MRV (most-constrained-first) ordering
                 local degree = {}
                 for i = 1, nVars do degree[cellsInComp[i]] = 0 end
                 for ci = 1, #consInComp do
@@ -670,14 +727,9 @@ local function solveCSP(b)
 
                 for ci = 1, #consInComp do
                     local c = consInComp[ci]
-                    localCons[ci] = {
-                        need = c.need,
-                        assignedMines = 0,
-                        unassigned = #c.cells,
-                    }
+                    localCons[ci] = { need = c.need, assignedMines = 0, unassigned = #c.cells }
                     for j = 1, #c.cells do
-                        local vi = localVarIdx[c.cells[j]]
-                        local arr = varToLocalCons[vi]
+                        local arr = varToLocalCons[localVarIdx[c.cells[j]]]
                         arr[#arr + 1] = ci
                     end
                 end
@@ -696,25 +748,17 @@ local function solveCSP(b)
                         aborted = true
                         return
                     end
-
                     if idx > nVars then
                         totalSolutions = totalSolutions + 1
                         for i = 1, nVars do
-                            if assignment[i] == 1 then
-                                seenMine[i] = true
-                            else
-                                seenSafe[i] = true
-                            end
+                            if assignment[i] == 1 then seenMine[i] = true else seenSafe[i] = true end
                         end
                         return
                     end
-
                     local cList = varToLocalCons[idx]
                     local cLen = #cList
-
                     for val = 0, 1 do
                         if minesUsed + val <= remMinesGlobal then
-                            -- Forward-checking domain consistency
                             local ok = true
                             for j = 1, cLen do
                                 local lc = localCons[cList[j]]
@@ -725,7 +769,6 @@ local function solveCSP(b)
                                     break
                                 end
                             end
-
                             if ok then
                                 assignment[idx] = val
                                 for j = 1, cLen do
@@ -733,9 +776,7 @@ local function solveCSP(b)
                                     lc.assignedMines = lc.assignedMines + val
                                     lc.unassigned = lc.unassigned - 1
                                 end
-
                                 backtrack(idx + 1, minesUsed + val)
-
                                 for j = 1, cLen do
                                     local lc = localCons[cList[j]]
                                     lc.assignedMines = lc.assignedMines - val
@@ -770,7 +811,7 @@ local function solveCSP(b)
         end
     end
 
-    -- Collect dot items: Red = mine, Green = safe, Yellow = uncertain frontier (unknown)
+    -- Build compact dot render list strictly from unrevealed tiles
     local uncertainFrontier = {}
     local remConstraints = buildConstraints()
     for i = 1, #remConstraints do
@@ -796,89 +837,88 @@ local function solveCSP(b)
 end
 
 --------------------------------------------------------------------------------
--- Board Validity Check (Catches destroyed parts, reused parts, & new rounds)
+-- Fast Main Scanner Loop (Zero GetChildren during round, O(1) local grid scan)
 --------------------------------------------------------------------------------
-local function isBoardStale(b, progress)
-    if not b then return true end
-    local pf = getPartsFolder()
-    if not pf or pf ~= b.partsFolder then
-        return true
-    end
-    if not b.samplePart or b.samplePart.Parent ~= pf then
-        return true
-    end
-    if progress < lastProgress - 0.005 then
-        return true
-    end
-    local curCount = #pf:GetChildren()
-    if curCount ~= b.count then
-        return true
-    end
-    if b.sampleRevealed then
-        local sp = b.sampleRevealed.part
-        if sp.Parent ~= pf or not sp:FindFirstChild("NumberGui") then
-            return true
-        end
-    end
-    return false
-end
+refreshInfoRefs()
 
---------------------------------------------------------------------------------
--- 100 Hz Instant Delta Loop (pcall-protected)
---------------------------------------------------------------------------------
 task.spawn(function()
     while true do
-        pcall(function()
+        local ok = pcall(function()
             if not enabled then return end
 
             local now = tick()
-            local gameRunning, progress, totalMines = getGameInfo()
-
-            if not gameRunning then
-                if board ~= nil then
-                    clearBoard()
-                end
-                return
-            end
-
             local needRebuild = (board == nil)
 
-            if not needRebuild and (now - lastBoardCheck) >= RECHECK_BOARD_S then
-                lastBoardCheck = now
-                if isBoardStale(board, progress) then
-                    needRebuild = true
-                else
-                    lastProgress = progress
-                    board.totalMines = totalMines
+            -- Lightweight round-reset check (NO GetChildren!)
+            if (now - lastStateCheck) >= STATE_CHECK_S then
+                lastStateCheck = now
+                if not infoGameRunning then
+                    refreshInfoRefs()
+                end
+                local gameRunning = (not infoGameRunning) or (infoGameRunning.Value == true)
+                if not gameRunning then
+                    if board ~= nil then
+                        clearBoard()
+                    end
+                    return
+                end
+
+                if board then
+                    local prog = infoProgress and (tonumber(infoProgress.Value) or 0) or 0
+                    if prog < lastProgress - 0.005 then
+                        needRebuild = true
+                    elseif not board.samplePart or board.samplePart.Parent ~= board.partsFolder then
+                        needRebuild = true
+                    elseif (now - lastRevealedCheck) >= REVEALED_CHK_S then
+                        lastRevealedCheck = now
+                        if board.sampleNumbered then
+                            local sp = board.sampleNumbered.part
+                            if sp.Parent ~= board.partsFolder or not sp:FindFirstChild("NumberGui") then
+                                needRebuild = true
+                            end
+                        end
+                    end
+                    if not needRebuild then
+                        lastProgress = prog
+                        if infoMines and not infoMinesIsTiles then
+                            board.totalMines = tonumber(infoMines.Value) or 0
+                        end
+                    end
                 end
             end
 
             if needRebuild then
+                local gameRunning = (not infoGameRunning) or (infoGameRunning.Value == true)
+                if not gameRunning then return end
                 clearBoard()
                 board = buildBoard()
-                lastBoardCheck = tick()
+                lastStateCheck = tick()
                 if board then
                     solveCSP(board)
                 end
             elseif board then
-                local char = LocalPlayer and LocalPlayer.Character
-                local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                local hrp = getHrpFast(now)
                 local hrpPos = hrp and hrp.Position
-                local changed, broken = scanFast(board, hrpPos)
-                if broken then
-                    clearBoard()
-                elseif changed then
+                if scanFast(board, hrpPos, now) then
                     solveCSP(board)
                 end
             end
         end)
+
+        if not ok then
+            clearBoard()
+            cachedHrp = nil
+        end
+
         task.wait(SCAN_WAIT)
     end
 end)
 
 --------------------------------------------------------------------------------
--- Render Loop (H-Key Toggle + Plain Dots Only, pcall-protected)
+-- Ultra-Light Render Loop (Cached HRP, Diff-Only Dots, Zero FindFirstChild)
 --------------------------------------------------------------------------------
+local visBuf = {}
+
 RunService.RenderStepped:Connect(function()
     pcall(function()
         local hDown = isrbxactive() and iskeypressed(TOGGLE_KEY)
@@ -896,17 +936,18 @@ RunService.RenderStepped:Connect(function()
         local items = renderItems
         local nItems = #items
         if nItems == 0 then
-            hideAll()
+            if lastDrawCount > 0 then hideAll() end
             return
         end
 
-        local cam = Workspace.CurrentCamera
-        local char = LocalPlayer and LocalPlayer.Character
-        local hrp = char and char:FindFirstChild("HumanoidRootPart")
-        local refPos = (hrp and hrp.Position) or (cam and cam.Position) or Vector3.zero
+        local refPos = cachedHrp and cachedHrp.Position
+        if not refPos then
+            if not cachedCam then cachedCam = Workspace.CurrentCamera end
+            refPos = (cachedCam and cachedCam.Position) or Vector3.zero
+        end
         local rx, rz = refPos.X, refPos.Z
 
-        local vis = {}
+        local visCount = 0
         for i = 1, nItems do
             local it = items[i]
             local c = it.cell
@@ -914,33 +955,51 @@ RunService.RenderStepped:Connect(function()
             local dz = c.pz - rz
             local dSq = dx * dx + dz * dz
             if dSq <= MAX_DIST_SQ then
-                vis[#vis + 1] = { item = it, score = it.prio + dSq }
+                visCount = visCount + 1
+                local slot = visBuf[visCount]
+                if slot then
+                    slot.item = it
+                    slot.score = it.prio + dSq
+                else
+                    visBuf[visCount] = { item = it, score = it.prio + dSq }
+                end
             end
         end
 
-        if #vis > MAX_DRAW then
-            table.sort(vis, function(a, b2) return a.score < b2.score end)
+        if visCount > MAX_DRAW then
+            for i = visCount + 1, #visBuf do visBuf[i] = nil end
+            table.sort(visBuf, function(a, b2) return a.score < b2.score end)
         end
 
         local drawIdx = 0
-        local limit = math.min(#vis, MAX_DRAW)
+        local limit = min(visCount, MAX_DRAW)
         for i = 1, limit do
-            local it = vis[i].item
+            local it = visBuf[i].item
             local sp, onScr = WorldToScreen(it.cell.topCenter)
             if onScr then
                 drawIdx = drawIdx + 1
                 local d = dots[drawIdx]
                 d.Position = sp
-                d.Color = it.col
-                d.Visible = true
+                if dotColor[drawIdx] ~= it.col then
+                    d.Color = it.col
+                    dotColor[drawIdx] = it.col
+                end
+                if not dotVisible[drawIdx] then
+                    d.Visible = true
+                    dotVisible[drawIdx] = true
+                end
             end
         end
 
-        for i = drawIdx + 1, MAX_DRAW do
-            dots[i].Visible = false
+        for i = drawIdx + 1, lastDrawCount do
+            if dotVisible[i] then
+                dots[i].Visible = false
+                dotVisible[i] = false
+            end
         end
+        lastDrawCount = drawIdx
     end)
 end)
 
-notify("Minesweeper CSP loaded! Press [H] to toggle.", "Minesweeper", 3)
-print("[Matcha Minesweeper] CSP Dot overlay ready (Press H to toggle).")
+notify("Minesweeper CSP (Ultra-Fast) loaded! Press [H] to toggle.", "Minesweeper", 3)
+print("[Matcha Minesweeper] Ultra-Fast CSP ready (Press H to toggle).")
